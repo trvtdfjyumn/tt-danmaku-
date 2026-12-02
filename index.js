@@ -1,28 +1,57 @@
 /**
- * 剧情弹幕 — TauriTavern / SillyTavern 扩展
+ * 剧情弹幕 v0.2 — TauriTavern / SillyTavern 扩展
  * 纯 ES Module，无构建依赖。
  *
- * 安装：把本文件夹放到 data/extensions/third-party/tt-danmaku/
+ * 安装：data/default-user/extensions/tt-danmaku/
  * 入口：manifest.json -> index.js + style.css
  */
 
-const SETTINGS_KEY = 'ttd_settings_v1';
+const SETTINGS_KEY = 'ttd_settings_v2';
 const SCRIPT_URL = '../../../../script.js';
 
 const DEFAULT_SETTINGS = {
   enabled: false,
   mode: 'ai',        // ai | local
   trigger: 'batch',  // every | batch | manual
-  count: 6,
-  speed: 100,        // px / 秒
+  loop: true,        // 循环飘动
+  count: 8,          // 每波条数，1~50
+  giftRatio: 30,     // 礼物弹幕比例 %
+  area: 45,          // 弹幕区域占聊天区高度，从底部算 %
+  speed: 100,
   opacity: 0.92,
   fontSize: 16,
-  cooldown: 20000,   // 自动弹幕冷却，毫秒
+  cooldown: 20000,
+  gap: 3,            // 每轮循环间隔（秒）
 };
 
 const SYSTEM_PROMPT =
   '你是一个中文弹幕生成器。只输出弹幕文本，每行一条；' +
   '不要编号、引号、解释、开场白或结尾。';
+
+const COLORS = [
+  '#ffffff', '#ffd166', '#8be9fd', '#a3f7bf',
+  '#ffb3d9', '#ff9f7f', '#c4b5fd', '#f7f4a0',
+];
+
+const NAME_POOL = [
+  '柠檬汽水', '半夜追更', '不想上班', '橘子味的风', '阿茶',
+  '路过的猫', '小满', '枫叶', '星野', '一只鹅',
+  '熬夜冠军', '咕咕咕', '小狗不许动', '云朵', '月亮邮差',
+  '奶盖', '西瓜冰', '夜航班', '匿名观众', '路人甲',
+];
+
+/* 礼物：价格决定颜色等级 */
+const GIFTS = [
+  { icon: '💗', name: '小心心', price: 1 },
+  { icon: '🌶️', name: '辣条', price: 5 },
+  { icon: '🍭', name: '棒棒糖', price: 10 },
+  { icon: '🌷', name: '小花花', price: 20 },
+  { icon: '🧋', name: '奶茶', price: 50 },
+  { icon: '🍰', name: '蛋糕', price: 100 },
+  { icon: '🚀', name: '火箭', price: 500 },
+  { icon: '🏰', name: '城堡', price: 1000 },
+  { icon: '🎡', name: '嘉年华', price: 3000 },
+];
 
 const LOCAL_POOL = [
   '这剧情我熟，但还是想看',
@@ -74,15 +103,19 @@ let layerEl = null;
 let panelEl = null;
 let fabEl = null;
 
-let laneHeight = 34;
+let laneHeight = 32;
+let laneCount = 6;
+let areaTop = 0;
 let laneNext = [];
+
 let active = new Set();
+let lastBatch = [];
+let cycleSeq = 0;
+let cycleTimers = [];
 
 let msgCounter = 0;
 let lastRunAt = 0;
 let busy = false;
-let burstTimer = null;
-let burstSeq = 0;
 let rectObserver = null;
 let rectAttempts = 0;
 
@@ -130,6 +163,10 @@ function shuffle(list) {
   return list;
 }
 
+function pick(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
 /* ------------------------------ 设置 ------------------------------- */
 
 function loadSettings() {
@@ -144,13 +181,17 @@ function loadSettings() {
 function normalizeSettings(input) {
   const out = { ...DEFAULT_SETTINGS, ...(input || {}) };
   out.enabled = !!out.enabled;
+  out.loop = !!out.loop;
   out.mode = out.mode === 'local' ? 'local' : 'ai';
   out.trigger = ['every', 'batch', 'manual'].includes(out.trigger) ? out.trigger : 'batch';
-  out.count = clamp(Math.round(Number(out.count) || 6), 3, 12);
+  out.count = clamp(Math.round(Number(out.count) || 8), 1, 50);
+  out.giftRatio = clamp(Math.round(Number(out.giftRatio) || 0), 0, 100);
+  out.area = clamp(Math.round(Number(out.area) || 45), 20, 70);
   out.speed = clamp(Math.round(Number(out.speed) || 100), 50, 180);
   out.opacity = clamp(Number(out.opacity) || 0.92, 0.3, 1);
   out.fontSize = clamp(Math.round(Number(out.fontSize) || 16), 12, 26);
   out.cooldown = clamp(Math.round(Number(out.cooldown) || 20000), 5000, 120000);
+  out.gap = clamp(Math.round(Number(out.gap) || 3), 1, 30);
   return out;
 }
 
@@ -158,7 +199,7 @@ function persist() {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch {
-    /* localStorage 不可用时忽略 */
+    /* 忽略 */
   }
   if (layerEl) {
     layerEl.style.opacity = String(settings.opacity);
@@ -206,7 +247,7 @@ async function resolveFunction(name) {
         fn = mod[name];
       }
     } catch {
-      /* 上下文里没有，动态导入也失败，走本地模式 */
+      /* 走本地模式 */
     }
   }
 
@@ -249,8 +290,18 @@ function mountUI() {
         </select>
       </label>
 
-      <label class="ttd-row"><span>每波条数 <b id="ttd-count-val">6</b></span>
-        <input type="range" id="ttd-count" min="3" max="12" step="1">
+      <label class="ttd-row"><span>循环飘动</span><input type="checkbox" id="ttd-loop"></label>
+
+      <label class="ttd-row"><span>每波条数</span>
+        <input type="number" id="ttd-count" min="1" max="50" step="1" inputmode="numeric">
+      </label>
+
+      <label class="ttd-row"><span>礼物比例 <b id="ttd-gift-val">30%</b></span>
+        <input type="range" id="ttd-gift" min="0" max="100" step="5">
+      </label>
+
+      <label class="ttd-row"><span>下方占比 <b id="ttd-area-val">45%</b></span>
+        <input type="range" id="ttd-area" min="20" max="70" step="5">
       </label>
 
       <label class="ttd-row"><span>速度</span>
@@ -270,7 +321,7 @@ function mountUI() {
         <button id="ttd-clear" type="button">清屏</button>
       </div>
 
-      <p class="ttd-hint">AI 模式会额外调用一次当前模型，可能产生费用；生成失败会自动改用本地弹幕。</p>
+      <p class="ttd-hint">循环飘动重复播放上一批内容，不会重复调用模型；「来一波」才重新生成。礼物弹幕按价格分五档，越贵越亮。</p>
     </div>
     <div id="ttd-layer" aria-hidden="true"></div>
     `,
@@ -283,7 +334,6 @@ function mountUI() {
 
 function bindControls() {
   fabEl.addEventListener('click', () => togglePanel());
-
   byId('ttd-close').addEventListener('click', () => togglePanel(false));
 
   document.addEventListener('keydown', (event) => {
@@ -296,6 +346,18 @@ function bindControls() {
     settings.enabled = !!event.target.checked;
     persist();
     applyEnabled(true);
+  });
+
+  byId('ttd-loop').addEventListener('change', (event) => {
+    settings.loop = !!event.target.checked;
+    persist();
+    if (settings.enabled) {
+      if (settings.loop && lastBatch.length) {
+        playBatch(lastBatch);
+      } else if (!settings.loop) {
+        stopCycle();
+      }
+    }
   });
 
   byId('ttd-mode').addEventListener('change', (event) => {
@@ -311,10 +373,23 @@ function bindControls() {
     persist();
   });
 
-  byId('ttd-count').addEventListener('input', (event) => {
-    settings.count = clamp(parseInt(event.target.value, 10) || 6, 3, 12);
-    byId('ttd-count-val').textContent = String(settings.count);
+  byId('ttd-count').addEventListener('change', (event) => {
+    settings.count = clamp(parseInt(event.target.value, 10) || 1, 1, 50);
+    event.target.value = String(settings.count);
     persist();
+  });
+
+  byId('ttd-gift').addEventListener('input', (event) => {
+    settings.giftRatio = clamp(parseInt(event.target.value, 10) || 0, 0, 100);
+    byId('ttd-gift-val').textContent = `${settings.giftRatio}%`;
+    persist();
+  });
+
+  byId('ttd-area').addEventListener('input', (event) => {
+    settings.area = clamp(parseInt(event.target.value, 10) || 45, 20, 70);
+    byId('ttd-area-val').textContent = `${settings.area}%`;
+    persist();
+    syncLayerRect(true);
   });
 
   byId('ttd-speed').addEventListener('input', (event) => {
@@ -343,10 +418,14 @@ function bindControls() {
 
 function applySettingsToUI() {
   byId('ttd-enabled').checked = settings.enabled;
+  byId('ttd-loop').checked = settings.loop;
   byId('ttd-mode').value = settings.mode;
   byId('ttd-trigger').value = settings.trigger;
-  byId('ttd-count').value = settings.count;
-  byId('ttd-count-val').textContent = String(settings.count);
+  byId('ttd-count').value = String(settings.count);
+  byId('ttd-gift').value = settings.giftRatio;
+  byId('ttd-gift-val').textContent = `${settings.giftRatio}%`;
+  byId('ttd-area').value = settings.area;
+  byId('ttd-area-val').textContent = `${settings.area}%`;
   byId('ttd-speed').value = settings.speed;
   byId('ttd-opacity').value = Math.round(settings.opacity * 100);
   byId('ttd-font').value = settings.fontSize;
@@ -386,7 +465,11 @@ function applyEnabled(announce) {
   syncLayerRect(true);
 
   if (announce) {
-    showBurst(['弹幕已开启', '来一波试试']);
+    if (settings.loop && lastBatch.length) {
+      playBatch(lastBatch);
+    } else {
+      quickBurst(['弹幕已开启', '来一波试试']);
+    }
   }
 }
 
@@ -412,18 +495,65 @@ function syncLayerRect(force = false) {
   layerEl.style.width = `${Math.round(rect.width)}px`;
   layerEl.style.height = `${Math.round(rect.height)}px`;
 
-  const nextLaneHeight = Math.max(26, Math.round(settings.fontSize * 2.1));
-  const nextLaneCount = Math.max(3, Math.floor((rect.height * 0.82) / nextLaneHeight));
+  const share = clamp(settings.area, 20, 70) / 100;
+  const nextAreaTop = Math.round(rect.height * (1 - share));
+  const nextLaneHeight = Math.max(24, Math.round(settings.fontSize * 1.85));
+  const nextLaneCount = Math.max(2, Math.floor((rect.height - nextAreaTop - 6) / nextLaneHeight));
 
-  if (force || nextLaneHeight !== laneHeight || nextLaneCount !== laneNext.length) {
+  if (
+    force ||
+    nextLaneHeight !== laneHeight ||
+    nextLaneCount !== laneCount ||
+    nextAreaTop !== areaTop ||
+    laneNext.length !== nextLaneCount
+  ) {
     laneHeight = nextLaneHeight;
-    laneNext = new Array(nextLaneCount).fill(0);
+    laneCount = nextLaneCount;
+    areaTop = nextAreaTop;
+    laneNext = new Array(laneCount).fill(0);
   }
 
   return true;
 }
 
-function spawn(text) {
+function giftTier(gift) {
+  if (gift.price >= 1000) {
+    return 5;
+  }
+  if (gift.price >= 500) {
+    return 4;
+  }
+  if (gift.price >= 100) {
+    return 3;
+  }
+  if (gift.price >= 20) {
+    return 2;
+  }
+  return 1;
+}
+
+function pickGift() {
+  const weights = GIFTS.map((gift) => 1 / Math.pow(gift.price, 0.35));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  let roll = Math.random() * total;
+  for (let i = 0; i < GIFTS.length; i++) {
+    roll -= weights[i];
+    if (roll <= 0) {
+      return GIFTS[i];
+    }
+  }
+  return GIFTS[0];
+}
+
+function buildGiftItem() {
+  return {
+    kind: 'gift',
+    gift: pickGift(),
+    user: pick(NAME_POOL),
+  };
+}
+
+function spawn(item) {
   if (!settings.enabled || !layerEl) {
     return;
   }
@@ -431,26 +561,37 @@ function spawn(text) {
     return;
   }
 
-  const clean = String(text || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 60);
-
-  if (!clean) {
-    return;
-  }
-
-  if (active.size >= 48) {
-    const oldest = active.values().next().value;
-    if (oldest) {
-      removeEntry(oldest);
-    }
-  }
-
+  const isGift = item.kind === 'gift';
   const node = document.createElement('div');
   node.className = 'ttd-item';
-  node.textContent = clean;
-  node.style.fontSize = `${settings.fontSize}px`;
+
+  let size;
+  if (isGift) {
+    node.classList.add('ttd-gift', `g${giftTier(item.gift)}`);
+    size = settings.fontSize * (1.05 + Math.random() * 0.3);
+  } else {
+    node.style.color = pick(COLORS);
+    size = settings.fontSize * (0.85 + Math.random() * 0.45);
+  }
+  node.style.fontSize = `${Math.round(size)}px`;
+
+  if (isGift) {
+    const icon = document.createElement('span');
+    icon.className = 'ttd-gicon';
+    icon.textContent = item.gift.icon;
+
+    const user = document.createElement('span');
+    user.className = 'ttd-user';
+    user.textContent = item.user;
+
+    const label = document.createElement('span');
+    label.textContent = ` 送出 ${item.gift.name}×1`;
+
+    node.append(icon, user, label);
+  } else {
+    node.textContent = String(item.text || '').slice(0, 60);
+  }
+
   node.style.top = '0px';
   node.style.transform = 'translateX(0px)';
   node.style.visibility = 'hidden';
@@ -470,25 +611,24 @@ function spawn(text) {
   }
 
   const start = Math.max(now, earliest);
-  if (start - now > 8000) {
+  if (start - now > 9000) {
     node.remove();
-    setTimeout(() => spawn(clean), 3000);
     return;
   }
 
   const speed = Math.max(30, settings.speed);
+  const duration = Math.max(2200, ((viewWidth + width) / speed) * 1000);
 
   node.style.visibility = '';
-  node.style.top = `${Math.round(lane * laneHeight + 6)}px`;
+  node.style.top = `${Math.round(areaTop + (laneCount - 1 - lane) * laneHeight + 2)}px`;
   node.style.transform = `translateX(${viewWidth}px)`;
 
-  const duration = Math.max(2200, ((viewWidth + width) / speed) * 1000);
-  laneNext[lane] = start + ((width + 36) / speed) * 1000;
+  laneNext[lane] = start + ((width + 40) / speed) * 1000;
 
   const anim = node.animate(
     [
       { transform: `translateX(${viewWidth}px)` },
-      { transform: `translateX(${-width - 12}px)` },
+      { transform: `translateX(${-width - 14}px)` },
     ],
     {
       duration,
@@ -511,14 +651,22 @@ function removeEntry(entry) {
   try {
     entry.anim.cancel();
   } catch {
-    /* 动画可能已结束 */
+    /* 已结束 */
   }
   entry.node.remove();
   active.delete(entry);
 }
 
+function stopCycle() {
+  cycleSeq += 1;
+  for (const timer of cycleTimers) {
+    clearTimeout(timer);
+  }
+  cycleTimers = [];
+}
+
 function clearAll() {
-  burstSeq += 1;
+  stopCycle();
   for (const entry of [...active]) {
     removeEntry(entry);
   }
@@ -526,16 +674,59 @@ function clearAll() {
   laneNext = laneNext.map(() => 0);
 }
 
-function showBurst(texts) {
-  const seq = ++burstSeq;
-  texts.forEach((text, index) => {
-    const delay = index * (420 + Math.random() * 380);
+function travelEstimate() {
+  const width = layerEl?.clientWidth || 320;
+  const speed = Math.max(30, settings.speed);
+  return clamp(((width + 420) / speed) * 1000, 3500, 26000);
+}
+
+function playBatch(items) {
+  lastBatch = items;
+  const seq = ++cycleSeq;
+  for (const timer of cycleTimers) {
+    clearTimeout(timer);
+  }
+  cycleTimers = [];
+
+  const stagger = 380;
+  let lastDelay = 0;
+
+  items.forEach((item, index) => {
+    const delay = index * stagger + Math.random() * 120;
+    lastDelay = Math.max(lastDelay, delay);
+    cycleTimers.push(
+      setTimeout(() => {
+        if (seq === cycleSeq) {
+          spawn(item);
+        }
+      }, delay),
+    );
+  });
+
+  const cycleMs = lastDelay + travelEstimate() + 900;
+
+  cycleTimers.push(
     setTimeout(() => {
-      if (seq !== burstSeq || !settings.enabled) {
+      if (seq !== cycleSeq) {
         return;
       }
-      spawn(text);
-    }, delay);
+      if (settings.loop && settings.enabled && lastBatch.length) {
+        playBatch(lastBatch);
+      }
+    }, cycleMs + settings.gap * 1000),
+  );
+}
+
+function quickBurst(texts) {
+  const seq = ++cycleSeq;
+  texts.forEach((text, index) => {
+    cycleTimers.push(
+      setTimeout(() => {
+        if (seq === cycleSeq && settings.enabled) {
+          spawn({ kind: 'text', text });
+        }
+      }, index * 520 + Math.random() * 200),
+    );
   });
 }
 
@@ -666,14 +857,18 @@ function localComments(count) {
 
   shuffle(pool);
   const name = pickCharacterName();
+  const out = [];
 
-  return pool
-    .slice(0, count)
-    .map((line) => line.split('{char}').join(name));
+  for (let i = 0; i < count; i++) {
+    const base = pool[i % pool.length];
+    out.push(base.split('{char}').join(name) + (i >= pool.length ? ` ${i}` : ''));
+  }
+
+  return out;
 }
 
 async function callModel(prompt, count) {
-  const responseLength = Math.max(240, count * 48);
+  const responseLength = Math.max(320, count * 56);
 
   const generateRaw = await resolveFunction('generateRaw');
   if (generateRaw) {
@@ -718,6 +913,24 @@ async function callModel(prompt, count) {
   return '';
 }
 
+function composeBatch(texts) {
+  const items = texts.map((text) => ({ kind: 'text', text }));
+  const ratio = settings.giftRatio;
+
+  if (ratio > 0 && items.length) {
+    const giftCount = Math.min(
+      items.length,
+      Math.max(1, Math.round((items.length * ratio) / 100)),
+    );
+    for (let i = 0; i < giftCount; i++) {
+      const index = Math.floor(Math.random() * items.length);
+      items[index] = buildGiftItem();
+    }
+  }
+
+  return shuffle(items);
+}
+
 async function runBurst(manual) {
   if (!settings.enabled) {
     setStatus('先打开启用开关');
@@ -738,6 +951,7 @@ async function runBurst(manual) {
   try {
     const excerpt = buildExcerpt();
     let texts = [];
+    let note = '';
 
     if (settings.mode === 'ai' && excerpt) {
       setStatus('AI 正在生成弹幕…');
@@ -745,24 +959,25 @@ async function runBurst(manual) {
       texts = parseLines(raw, settings.count);
 
       if (texts.length < Math.min(2, settings.count)) {
-        setStatus('AI 未返回可用弹幕，已切本地模板');
         texts = localComments(settings.count);
-      } else {
-        setStatus(`本波 ${texts.length} 条`);
+        note = 'AI 无输出，已用本地模板';
       }
     } else {
       texts = localComments(settings.count);
-      setStatus(`本波 ${texts.length} 条`);
+      note = '本地模板';
     }
 
-    if (settings.enabled && texts.length) {
-      showBurst(texts);
+    const items = composeBatch(texts);
+    setStatus(`${note ? note + ' · ' : ''}${items.length} 条`);
+
+    if (settings.enabled && items.length) {
+      playBatch(items);
     }
   } catch (error) {
     console.error('[剧情弹幕] 生成失败：', error);
     setStatus('生成失败，已用本地模板');
     if (settings.enabled) {
-      showBurst(localComments(settings.count));
+      playBatch(composeBatch(localComments(settings.count)));
     }
   } finally {
     busy = false;
@@ -788,8 +1003,7 @@ function onMessageReceived() {
     return;
   }
 
-  clearTimeout(burstTimer);
-  burstTimer = setTimeout(() => {
+  setTimeout(() => {
     if (settings.enabled) {
       runBurst(false);
     }
@@ -797,8 +1011,8 @@ function onMessageReceived() {
 }
 
 function onChatChanged() {
-  clearTimeout(burstTimer);
   clearAll();
+  lastBatch = [];
   msgCounter = 0;
   lastRunAt = 0;
   setStatus('待命');
