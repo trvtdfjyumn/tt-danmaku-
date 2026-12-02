@@ -1,0 +1,11 @@
+{
+  "display_name": "剧情弹幕",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "anonymous",
+  "version": "0.1.0",
+  "auto_update": false
+}
