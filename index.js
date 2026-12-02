@@ -1,27 +1,39 @@
 /**
- * 剧情弹幕 v0.2 — TauriTavern / SillyTavern 扩展
+ * 剧情弹幕 v0.3 — TauriTavern / SillyTavern 扩展
  * 纯 ES Module，无构建依赖。
  *
  * 安装：data/default-user/extensions/tt-danmaku/
  * 入口：manifest.json -> index.js + style.css
  */
 
-const SETTINGS_KEY = 'ttd_settings_v2';
+const SETTINGS_KEY = 'ttd_settings_v3';
+const LEGACY_KEY = 'ttd_settings_v2';
 const SCRIPT_URL = '../../../../script.js';
+
+const DEFAULT_PROMPT = `你是直播间的弹幕观众。阅读下面的剧情片段，写 {count} 条观众会发的弹幕。
+要求：
+1. 每条 6~24 个汉字，口语化，有情绪：吐槽、磕到了、惊呼、玩梗、站队都可以；
+2. 必须结合片段里的具体人物、动作、台词或气氛，不要写通用废话；
+3. 不要复述原文，不要替角色说话；
+4. 一行一条，不要编号和引号。
+
+【剧情片段】
+{story}`;
 
 const DEFAULT_SETTINGS = {
   enabled: false,
-  mode: 'ai',        // ai | local
-  trigger: 'batch',  // every | batch | manual
-  loop: true,        // 循环飘动
-  count: 8,          // 每波条数，1~50
-  giftRatio: 30,     // 礼物弹幕比例 %
-  area: 45,          // 弹幕区域占聊天区高度，从底部算 %
+  mode: 'ai',         // ai | local
+  trigger: 'story',   // story | batch | manual
+  loop: true,
+  count: 8,
+  giftRatio: 30,
+  area: 45,
   speed: 100,
   opacity: 0.92,
   fontSize: 16,
   cooldown: 20000,
-  gap: 3,            // 每轮循环间隔（秒）
+  gap: 3,
+  customPrompt: DEFAULT_PROMPT,
 };
 
 const SYSTEM_PROMPT =
@@ -40,7 +52,6 @@ const NAME_POOL = [
   '奶盖', '西瓜冰', '夜航班', '匿名观众', '路人甲',
 ];
 
-/* 礼物：价格决定颜色等级 */
 const GIFTS = [
   { icon: '💗', name: '小心心', price: 1 },
   { icon: '🌶️', name: '辣条', price: 5 },
@@ -96,6 +107,10 @@ const LOCAL_POOL = [
   '再靠近一点',
 ];
 
+const MAX_ACTIVE = 70;
+const MAX_WAIT_MS = 12000;
+const MAX_RETRY = 3;
+
 let ctx = null;
 let settings = { ...DEFAULT_SETTINGS };
 
@@ -109,13 +124,19 @@ let areaTop = 0;
 let laneNext = [];
 
 let active = new Set();
+let pendingCount = 0;
 let lastBatch = [];
 let cycleSeq = 0;
 let cycleTimers = [];
+let cyclePoll = null;
 
 let msgCounter = 0;
 let lastRunAt = 0;
 let busy = false;
+let queuedRun = false;
+let pendingTimer = null;
+let promptSaveTimer = null;
+
 let rectObserver = null;
 let rectAttempts = 0;
 
@@ -170,9 +191,19 @@ function pick(list) {
 /* ------------------------------ 设置 ------------------------------- */
 
 function loadSettings() {
+  let raw = null;
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    return normalizeSettings(raw ? JSON.parse(raw) : {});
+    raw = localStorage.getItem(SETTINGS_KEY) || localStorage.getItem(LEGACY_KEY);
+  } catch {
+    raw = null;
+  }
+
+  if (!raw) {
+    return { ...DEFAULT_SETTINGS };
+  }
+
+  try {
+    return normalizeSettings(JSON.parse(raw));
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -183,15 +214,24 @@ function normalizeSettings(input) {
   out.enabled = !!out.enabled;
   out.loop = !!out.loop;
   out.mode = out.mode === 'local' ? 'local' : 'ai';
-  out.trigger = ['every', 'batch', 'manual'].includes(out.trigger) ? out.trigger : 'batch';
+
+  if (!['story', 'batch', 'manual'].includes(out.trigger)) {
+    out.trigger = out.trigger === 'every' ? 'story' : 'batch';
+  }
+
   out.count = clamp(Math.round(Number(out.count) || 8), 1, 50);
   out.giftRatio = clamp(Math.round(Number(out.giftRatio) || 0), 0, 100);
-  out.area = clamp(Math.round(Number(out.area) || 45), 20, 70);
+  out.area = clamp(Math.round(Number(out.area) || 45), 20, 75);
   out.speed = clamp(Math.round(Number(out.speed) || 100), 50, 180);
   out.opacity = clamp(Number(out.opacity) || 0.92, 0.3, 1);
   out.fontSize = clamp(Math.round(Number(out.fontSize) || 16), 12, 26);
   out.cooldown = clamp(Math.round(Number(out.cooldown) || 20000), 5000, 120000);
   out.gap = clamp(Math.round(Number(out.gap) || 3), 1, 30);
+  out.customPrompt =
+    typeof out.customPrompt === 'string' && out.customPrompt.trim()
+      ? out.customPrompt.slice(0, 4000)
+      : DEFAULT_PROMPT;
+
   return out;
 }
 
@@ -284,13 +324,17 @@ function mountUI() {
 
       <label class="ttd-row"><span>触发时机</span>
         <select id="ttd-trigger">
-          <option value="every">每条 AI 消息</option>
+          <option value="story">剧情推进时自动</option>
           <option value="batch">每 3 条 AI 消息</option>
           <option value="manual">仅手动</option>
         </select>
       </label>
 
       <label class="ttd-row"><span>循环飘动</span><input type="checkbox" id="ttd-loop"></label>
+
+      <label class="ttd-row"><span>循环间隔 <b id="ttd-gap-val">3s</b></span>
+        <input type="range" id="ttd-gap" min="1" max="30" step="1">
+      </label>
 
       <label class="ttd-row"><span>每波条数</span>
         <input type="number" id="ttd-count" min="1" max="50" step="1" inputmode="numeric">
@@ -301,7 +345,7 @@ function mountUI() {
       </label>
 
       <label class="ttd-row"><span>下方占比 <b id="ttd-area-val">45%</b></span>
-        <input type="range" id="ttd-area" min="20" max="70" step="5">
+        <input type="range" id="ttd-area" min="20" max="75" step="5">
       </label>
 
       <label class="ttd-row"><span>速度</span>
@@ -316,12 +360,20 @@ function mountUI() {
         <input type="range" id="ttd-font" min="12" max="26" step="1">
       </label>
 
+      <div class="ttd-prompt-head">
+        <span>提示词</span>
+        <button id="ttd-prompt-reset" type="button">恢复默认</button>
+      </div>
+      <textarea id="ttd-prompt" class="ttd-textarea" rows="6" spellcheck="false"
+        placeholder="用 {count} 表示条数、{story} 表示剧情片段、{char} 表示角色名"></textarea>
+      <p class="ttd-hint">可用占位符：{count} 条数、{story} 剧情片段、{char} 角色名。没写 {story} 会自动把片段附在末尾。</p>
+
       <div class="ttd-actions">
         <button id="ttd-burst" type="button">来一波</button>
         <button id="ttd-clear" type="button">清屏</button>
       </div>
 
-      <p class="ttd-hint">循环飘动重复播放上一批内容，不会重复调用模型；「来一波」才重新生成。礼物弹幕按价格分五档，越贵越亮。</p>
+      <p class="ttd-hint">循环飘动重复播放上一批内容，不会重复调用模型；「来一波」或剧情推进才重新生成。礼物弹幕按价格分五档，越贵越亮。</p>
     </div>
     <div id="ttd-layer" aria-hidden="true"></div>
     `,
@@ -351,12 +403,13 @@ function bindControls() {
   byId('ttd-loop').addEventListener('change', (event) => {
     settings.loop = !!event.target.checked;
     persist();
-    if (settings.enabled) {
-      if (settings.loop && lastBatch.length) {
-        playBatch(lastBatch);
-      } else if (!settings.loop) {
-        stopCycle();
-      }
+    if (!settings.enabled) {
+      return;
+    }
+    if (!settings.loop) {
+      stopCycle();
+    } else if (lastBatch.length) {
+      playBatch(lastBatch);
     }
   });
 
@@ -366,10 +419,16 @@ function bindControls() {
   });
 
   byId('ttd-trigger').addEventListener('change', (event) => {
-    settings.trigger = ['every', 'batch', 'manual'].includes(event.target.value)
+    settings.trigger = ['story', 'batch', 'manual'].includes(event.target.value)
       ? event.target.value
-      : 'batch';
+      : 'story';
     msgCounter = 0;
+    persist();
+  });
+
+  byId('ttd-gap').addEventListener('input', (event) => {
+    settings.gap = clamp(parseInt(event.target.value, 10) || 3, 1, 30);
+    byId('ttd-gap-val').textContent = `${settings.gap}s`;
     persist();
   });
 
@@ -386,7 +445,7 @@ function bindControls() {
   });
 
   byId('ttd-area').addEventListener('input', (event) => {
-    settings.area = clamp(parseInt(event.target.value, 10) || 45, 20, 70);
+    settings.area = clamp(parseInt(event.target.value, 10) || 45, 20, 75);
     byId('ttd-area-val').textContent = `${settings.area}%`;
     persist();
     syncLayerRect(true);
@@ -408,6 +467,20 @@ function bindControls() {
     syncLayerRect(true);
   });
 
+  const promptEl = byId('ttd-prompt');
+  promptEl.addEventListener('input', () => {
+    settings.customPrompt = promptEl.value.slice(0, 4000);
+    clearTimeout(promptSaveTimer);
+    promptSaveTimer = setTimeout(persist, 400);
+  });
+
+  byId('ttd-prompt-reset').addEventListener('click', () => {
+    settings.customPrompt = DEFAULT_PROMPT;
+    byId('ttd-prompt').value = DEFAULT_PROMPT;
+    persist();
+    setStatus('提示词已恢复默认');
+  });
+
   byId('ttd-burst').addEventListener('click', () => runBurst(true));
 
   byId('ttd-clear').addEventListener('click', () => {
@@ -421,6 +494,8 @@ function applySettingsToUI() {
   byId('ttd-loop').checked = settings.loop;
   byId('ttd-mode').value = settings.mode;
   byId('ttd-trigger').value = settings.trigger;
+  byId('ttd-gap').value = settings.gap;
+  byId('ttd-gap-val').textContent = `${settings.gap}s`;
   byId('ttd-count').value = String(settings.count);
   byId('ttd-gift').value = settings.giftRatio;
   byId('ttd-gift-val').textContent = `${settings.giftRatio}%`;
@@ -429,6 +504,7 @@ function applySettingsToUI() {
   byId('ttd-speed').value = settings.speed;
   byId('ttd-opacity').value = Math.round(settings.opacity * 100);
   byId('ttd-font').value = settings.fontSize;
+  byId('ttd-prompt').value = settings.customPrompt;
 }
 
 function togglePanel(force) {
@@ -480,7 +556,7 @@ function syncLayerRect(force = false) {
     return false;
   }
 
-  const chat = byId('chat');
+  const chat = byId('chat') || byId('chat_container');
   if (!chat) {
     return false;
   }
@@ -495,23 +571,21 @@ function syncLayerRect(force = false) {
   layerEl.style.width = `${Math.round(rect.width)}px`;
   layerEl.style.height = `${Math.round(rect.height)}px`;
 
-  const share = clamp(settings.area, 20, 70) / 100;
+  const share = clamp(settings.area, 20, 75) / 100;
   const nextAreaTop = Math.round(rect.height * (1 - share));
   const nextLaneHeight = Math.max(24, Math.round(settings.fontSize * 1.85));
-  const nextLaneCount = Math.max(2, Math.floor((rect.height - nextAreaTop - 6) / nextLaneHeight));
+  const nextLaneCount = Math.max(
+    2,
+    Math.floor((rect.height - nextAreaTop - 6) / nextLaneHeight),
+  );
 
-  if (
-    force ||
-    nextLaneHeight !== laneHeight ||
-    nextLaneCount !== laneCount ||
-    nextAreaTop !== areaTop ||
-    laneNext.length !== nextLaneCount
-  ) {
-    laneHeight = nextLaneHeight;
-    laneCount = nextLaneCount;
-    areaTop = nextAreaTop;
-    laneNext = new Array(laneCount).fill(0);
+  if (force || laneNext.length !== nextLaneCount) {
+    laneNext = new Array(nextLaneCount).fill(0);
   }
+
+  laneHeight = nextLaneHeight;
+  laneCount = nextLaneCount;
+  areaTop = nextAreaTop;
 
   return true;
 }
@@ -546,19 +620,37 @@ function pickGift() {
 }
 
 function buildGiftItem() {
+  const gift = pickGift();
+  const qty = gift.price <= 20 ? 1 + Math.floor(Math.random() * 9) : 1;
   return {
     kind: 'gift',
-    gift: pickGift(),
+    gift,
+    qty,
     user: pick(NAME_POOL),
   };
 }
 
-function spawn(item) {
+function evictOldest() {
+  const oldest = active.values().next().value;
+  if (oldest) {
+    removeEntry(oldest);
+  }
+}
+
+function spawn(item, attempt = 0) {
   if (!settings.enabled || !layerEl) {
     return;
   }
   if (!syncLayerRect()) {
     return;
+  }
+
+  if (layerEl.clientWidth < 40 || layerEl.clientHeight < 40) {
+    return;
+  }
+
+  if (active.size >= MAX_ACTIVE) {
+    evictOldest();
   }
 
   const isGift = item.kind === 'gift';
@@ -585,7 +677,7 @@ function spawn(item) {
     user.textContent = item.user;
 
     const label = document.createElement('span');
-    label.textContent = ` 送出 ${item.gift.name}×1`;
+    label.textContent = ` 送出 ${item.gift.name}×${item.qty || 1}`;
 
     node.append(icon, user, label);
   } else {
@@ -599,6 +691,12 @@ function spawn(item) {
 
   const width = node.offsetWidth;
   const viewWidth = layerEl.clientWidth;
+
+  if (!width || !viewWidth) {
+    node.remove();
+    return;
+  }
+
   const now = performance.now();
 
   let lane = 0;
@@ -610,9 +708,19 @@ function spawn(item) {
     }
   }
 
-  const start = Math.max(now, earliest);
-  if (start - now > 9000) {
+  const start = Math.max(now, laneNext[lane] || 0);
+
+  if (start - now > MAX_WAIT_MS) {
     node.remove();
+    if (attempt < MAX_RETRY) {
+      pendingCount += 1;
+      setTimeout(() => {
+        pendingCount -= 1;
+        if (settings.enabled) {
+          spawn(item, attempt + 1);
+        }
+      }, 2500 + attempt * 1500);
+    }
     return;
   }
 
@@ -663,32 +771,71 @@ function stopCycle() {
     clearTimeout(timer);
   }
   cycleTimers = [];
+  if (cyclePoll !== null) {
+    clearInterval(cyclePoll);
+    cyclePoll = null;
+  }
 }
 
 function clearAll() {
+  clearTimeout(pendingTimer);
   stopCycle();
   for (const entry of [...active]) {
     removeEntry(entry);
   }
   active.clear();
+  pendingCount = 0;
   laneNext = laneNext.map(() => 0);
 }
 
-function travelEstimate() {
-  const width = layerEl?.clientWidth || 320;
-  const speed = Math.max(30, settings.speed);
-  return clamp(((width + 420) / speed) * 1000, 3500, 26000);
+function waitUntilIdle(seq) {
+  if (cyclePoll !== null) {
+    clearInterval(cyclePoll);
+  }
+
+  cyclePoll = setInterval(() => {
+    if (seq !== cycleSeq || !settings.enabled) {
+      clearInterval(cyclePoll);
+      cyclePoll = null;
+      return;
+    }
+    if (!settings.loop) {
+      clearInterval(cyclePoll);
+      cyclePoll = null;
+      return;
+    }
+    if (active.size > 0 || pendingCount > 0) {
+      return;
+    }
+
+    clearInterval(cyclePoll);
+    cyclePoll = null;
+
+    cycleTimers.push(
+      setTimeout(() => {
+        if (seq === cycleSeq && settings.loop && settings.enabled && lastBatch.length) {
+          playBatch(lastBatch);
+        }
+      }, settings.gap * 1000),
+    );
+  }, 500);
 }
 
 function playBatch(items) {
   lastBatch = items;
   const seq = ++cycleSeq;
+
   for (const timer of cycleTimers) {
     clearTimeout(timer);
   }
   cycleTimers = [];
 
-  const stagger = 380;
+  if (cyclePoll !== null) {
+    clearInterval(cyclePoll);
+    cyclePoll = null;
+  }
+
+  const stagger = clamp(700 - items.length * 8, 220, 700);
   let lastDelay = 0;
 
   items.forEach((item, index) => {
@@ -703,17 +850,12 @@ function playBatch(items) {
     );
   });
 
-  const cycleMs = lastDelay + travelEstimate() + 900;
-
   cycleTimers.push(
     setTimeout(() => {
-      if (seq !== cycleSeq) {
-        return;
+      if (seq === cycleSeq) {
+        waitUntilIdle(seq);
       }
-      if (settings.loop && settings.enabled && lastBatch.length) {
-        playBatch(lastBatch);
-      }
-    }, cycleMs + settings.gap * 1000),
+    }, lastDelay + 500),
   );
 }
 
@@ -774,17 +916,22 @@ function buildExcerpt() {
 }
 
 function buildPrompt(count, excerpt) {
-  return [
-    `阅读下面的角色扮演剧情，写 ${count} 条观众会发的弹幕。`,
-    '要求：',
-    '1. 每条 6~24 个汉字，口语化，有情绪：吐槽、磕到了、惊呼、玩梗、站队都可以；',
-    '2. 必须结合片段里的具体人物、动作、台词或气氛，不要写通用废话；',
-    '3. 不要复述原文，不要替角色说话；',
-    '4. 一行一条，不要编号和引号。',
-    '',
-    '【剧情片段】',
-    excerpt,
-  ].join('\n');
+  const template =
+    (settings.customPrompt || '').trim() || DEFAULT_PROMPT;
+
+  const hasStory = /\{story\}/.test(template);
+
+  let text = template
+    .replace(/\{count\}/g, () => String(count))
+    .replace(/\{char\}/g, () => pickCharacterName());
+
+  if (hasStory) {
+    text = text.replace(/\{story\}/g, () => excerpt);
+  } else if (excerpt) {
+    text += `\n\n【剧情片段】\n${excerpt}`;
+  }
+
+  return text;
 }
 
 function parseLines(raw, max) {
@@ -809,7 +956,7 @@ function parseLines(raw, max) {
       .replace(/[」”"'》】\]]+$/, '')
       .trim();
 
-    if (line.length < 3 || line.length > 34) {
+    if (line.length < 3 || line.length > 40) {
       continue;
     }
 
@@ -861,7 +1008,7 @@ function localComments(count) {
 
   for (let i = 0; i < count; i++) {
     const base = pool[i % pool.length];
-    out.push(base.split('{char}').join(name) + (i >= pool.length ? ` ${i}` : ''));
+    out.push(base.split('{char}').join(name));
   }
 
   return out;
@@ -922,8 +1069,10 @@ function composeBatch(texts) {
       items.length,
       Math.max(1, Math.round((items.length * ratio) / 100)),
     );
-    for (let i = 0; i < giftCount; i++) {
-      const index = Math.floor(Math.random() * items.length);
+
+    const indices = shuffle(items.map((_, index) => index)).slice(0, giftCount);
+
+    for (const index of indices) {
       items[index] = buildGiftItem();
     }
   }
@@ -933,15 +1082,25 @@ function composeBatch(texts) {
 
 async function runBurst(manual) {
   if (!settings.enabled) {
-    setStatus('先打开启用开关');
+    if (manual) {
+      setStatus('先打开启用开关');
+    }
     return;
   }
+
   if (busy) {
+    queuedRun = true;
     return;
   }
 
   const now = Date.now();
-  if (!manual && now - lastRunAt < settings.cooldown) {
+  const minGap = manual
+    ? 0
+    : settings.trigger === 'story'
+      ? 2500
+      : settings.cooldown;
+
+  if (now - lastRunAt < minGap) {
     return;
   }
 
@@ -981,13 +1140,38 @@ async function runBurst(manual) {
     }
   } finally {
     busy = false;
+    if (queuedRun) {
+      queuedRun = false;
+      setTimeout(() => {
+        if (settings.enabled) {
+          runBurst(true);
+        }
+      }, 600);
+    }
   }
 }
 
 /* ----------------------------- 事件 ------------------------------- */
 
-function onMessageReceived() {
+function scheduleRun(delay) {
+  clearTimeout(pendingTimer);
+  pendingTimer = setTimeout(() => {
+    if (settings.enabled) {
+      runBurst(false);
+    }
+  }, delay);
+}
+
+function onMessageReceived(messageId) {
   if (!settings.enabled) {
+    return;
+  }
+
+  if (
+    typeof messageId === 'number' &&
+    Array.isArray(ctx?.chat) &&
+    ctx.chat[messageId]?.is_user
+  ) {
     return;
   }
 
@@ -999,22 +1183,22 @@ function onMessageReceived() {
   if (settings.trigger === 'batch' && msgCounter % 3 !== 0) {
     return;
   }
-  if (Date.now() - lastRunAt < settings.cooldown) {
+
+  const guard = settings.trigger === 'story' ? 2500 : settings.cooldown;
+  if (Date.now() - lastRunAt < guard) {
     return;
   }
 
-  setTimeout(() => {
-    if (settings.enabled) {
-      runBurst(false);
-    }
-  }, 1500);
+  scheduleRun(settings.trigger === 'story' ? 900 : 1500);
 }
 
 function onChatChanged() {
+  clearTimeout(pendingTimer);
   clearAll();
   lastBatch = [];
   msgCounter = 0;
   lastRunAt = 0;
+  queuedRun = false;
   setStatus('待命');
 }
 
@@ -1027,13 +1211,16 @@ function wireEvents() {
     return;
   }
 
-  eventSource.on(eventTypes.MESSAGE_RECEIVED || 'message_received', onMessageReceived);
-  eventSource.on(eventTypes.CHAT_CHANGED || 'chat_changed', onChatChanged);
+  const onMessage = eventTypes.MESSAGE_RECEIVED || 'message_received';
+  const onChat = eventTypes.CHAT_CHANGED || 'chat_changed';
+
+  eventSource.on(onMessage, onMessageReceived);
+  eventSource.on(onChat, onChatChanged);
 }
 
 function startRectSync() {
   const attach = () => {
-    const chat = byId('chat');
+    const chat = byId('chat') || byId('chat_container');
     if (!chat) {
       rectAttempts += 1;
       if (rectAttempts < 30) {

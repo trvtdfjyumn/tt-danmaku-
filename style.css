@@ -1,4 +1,4 @@
-/* 剧情弹幕 v0.2 — UI 与弹幕层样式 */
+/* 剧情弹幕 v0.3 — UI 与弹幕层样式 */
 
 #ttd-fab {
   position: fixed;
@@ -42,8 +42,8 @@
   right: 46px;
   top: 50%;
   transform: translateY(-50%) translateX(10px);
-  width: min(310px, calc(100vw - 58px));
-  max-height: 80vh;
+  width: min(330px, calc(100vw - 52px));
+  max-height: 82vh;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 14px 14px;
@@ -145,7 +145,6 @@
   color: #e8ecf7;
 }
 
-/* 数字输入 */
 .ttd-row input[type="number"] {
   flex: 1;
   min-width: 0;
@@ -167,7 +166,6 @@
   margin: 0;
 }
 
-/* 滑块 */
 .ttd-row input[type="range"] {
   flex: 1;
   min-width: 0;
@@ -176,7 +174,6 @@
   background: transparent;
 }
 
-/* 开关 */
 .ttd-row input[type="checkbox"] {
   -webkit-appearance: none;
   appearance: none;
@@ -210,6 +207,60 @@
 
 .ttd-row input[type="checkbox"]:checked::after {
   transform: translateX(19px);
+}
+
+/* 提示词区 */
+.ttd-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 0 6px;
+}
+
+.ttd-prompt-head span {
+  color: #c3cbe0;
+  font-size: 12px;
+}
+
+.ttd-prompt-head button {
+  padding: 3px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #b7a6ff;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ttd-prompt-head button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.ttd-textarea {
+  display: block;
+  width: 100%;
+  min-height: 96px;
+  max-height: 220px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #e8ecf7;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.ttd-textarea:focus {
+  outline: none;
+  border-color: rgba(139, 92, 246, 0.7);
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .ttd-actions {
@@ -246,7 +297,7 @@
 }
 
 .ttd-hint {
-  margin: 10px 0 0;
+  margin: 8px 0 0;
   font-size: 10px;
   line-height: 1.55;
   color: #8b94ab;
@@ -284,7 +335,6 @@
   will-change: transform;
 }
 
-/* 礼物弹幕：价格越高，越亮 */
 .ttd-gift {
   padding: 3px 12px;
   border: 1px solid transparent;
