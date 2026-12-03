@@ -32,7 +32,8 @@ const DEFAULT_SETTINGS = {
   mode: 'ai',            // ai | local
   apiMode: 'host',       // host | deepseek
   dsKey: '',
-  dsModel: 'deepseek-chat',
+  dsModel: 'deepseek-flash',
+  dsThink: false,
   dsBase: 'https://api.deepseek.com',
   dsTemp: 1.2,
   trigger: 'story',      // story | batch | manual
@@ -267,7 +268,9 @@ function normalizeSettings(input) {
   out.dsModel =
     typeof out.dsModel === 'string' && out.dsModel.trim()
       ? out.dsModel.trim().slice(0, 80)
-      : 'deepseek-chat';
+      : 'deepseek-flash';
+
+  out.dsThink = !!out.dsThink;
   out.dsBase =
     typeof out.dsBase === 'string' && out.dsBase.trim()
       ? out.dsBase.trim().slice(0, 200)
@@ -503,13 +506,30 @@ async function callDeepSeek(prompt, count, override) {
     return { ok: false, message: '未填 API Key' };
   }
 
-  const model = String(override?.model ?? settings.dsModel ?? '').trim() || 'deepseek-chat';
+  const model = String(override?.model ?? settings.dsModel ?? '').trim() || 'deepseek-flash';
   const url = resolveEndpoint(override?.base ?? settings.dsBase);
 
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller
     ? setTimeout(() => controller.abort(), DS_TIMEOUT)
     : null;
+
+  const payload = {
+    model,
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: prompt },
+    ],
+    max_tokens: Math.max(256, Math.round(count * 90)),
+    stream: false,
+  };
+
+  /* 只在主动开启时才带 thinking，避免第三方中转站不认这个字段直接 400 */
+  if (settings.dsThink) {
+    payload.thinking = { type: 'enabled' };
+  } else {
+    payload.temperature = clamp(Number(settings.dsTemp) || 1.2, 0, 2);
+  }
 
   try {
     const response = await fetch(url, {
@@ -518,16 +538,7 @@ async function callDeepSeek(prompt, count, override) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${key}`,
       },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: prompt },
-        ],
-        temperature: clamp(Number(settings.dsTemp) || 1.2, 0, 2),
-        max_tokens: Math.max(256, Math.round(count * 90)),
-        stream: false,
-      }),
+      body: JSON.stringify(payload),
       signal: controller ? controller.signal : undefined,
     });
 
@@ -618,9 +629,11 @@ function mountUI() {
         </label>
 
         <label class="ttd-row"><span>模型</span>
-          <input type="text" id="ttd-dsmodel" class="ttd-input" list="ttd-dsmodels" spellcheck="false" placeholder="deepseek-chat">
+          <input type="text" id="ttd-dsmodel" class="ttd-input" list="ttd-dsmodels" spellcheck="false" placeholder="deepseek-flash">
         </label>
         <datalist id="ttd-dsmodels">
+          <option value="deepseek-flash"></option>
+          <option value="deepseek-v4-pro"></option>
           <option value="deepseek-chat"></option>
           <option value="deepseek-reasoner"></option>
         </datalist>
@@ -633,10 +646,12 @@ function mountUI() {
           <input type="range" id="ttd-dstemp" min="0" max="2" step="0.1">
         </label>
 
+        <label class="ttd-row"><span>思考模式</span><input type="checkbox" id="ttd-dsthink"></label>
+
         <div class="ttd-actions ttd-actions-tight">
           <button id="ttd-dstest" type="button">测试连接</button>
         </div>
-        <p class="ttd-hint">Key 只保存在本机设置里，只会发往上面填的接口地址。DeepSeek 失败时会自动改用当前聊天模型，再不行才用本地模板。</p>
+        <p class="ttd-hint">Key 只保存在本机设置里，只会发往上面填的接口地址。官方接口现在用 deepseek-flash / deepseek-v4-pro；第三方中转站请按它支持的模型名填，很多中转站仍然只认 deepseek-chat / deepseek-reasoner。模型名可以手填。思考模式下温度不生效。DeepSeek 失败时会自动改用当前聊天模型，再不行才用本地模板。</p>
       </div>
 
       <label class="ttd-row"><span>触发时机</span>
@@ -779,6 +794,12 @@ function bindControls() {
     persist();
   });
 
+  byId('ttd-dsthink').addEventListener('change', (event) => {
+    settings.dsThink = !!event.target.checked;
+    persist();
+    setStatus(settings.dsThink ? '思考模式已开，会慢一些' : '思考模式已关');
+  });
+
   byId('ttd-dstest').addEventListener('click', () => {
     testDeepSeek();
   });
@@ -918,6 +939,7 @@ function applySettingsToUI() {
   byId('ttd-dsbase').value = settings.dsBase;
   byId('ttd-dstemp').value = settings.dsTemp;
   byId('ttd-dstemp-val').textContent = Number(settings.dsTemp).toFixed(1);
+  byId('ttd-dsthink').checked = settings.dsThink;
   byId('ttd-clear-advance').checked = settings.clearOnAdvance;
   byId('ttd-loop').checked = settings.loop;
   byId('ttd-trigger').value = settings.trigger;
