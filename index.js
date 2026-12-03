@@ -1,5 +1,5 @@
 /**
- * 剧情弹幕 v0.5 — TauriTavern / SillyTavern 扩展
+ * 剧情弹幕 v0.6 — TauriTavern / SillyTavern 扩展
  * 纯 ES Module，无构建依赖。
  *
  * 安装：data/default-user/extensions/tt-danmaku/
@@ -10,6 +10,7 @@ const SETTINGS_KEY = 'ttd_settings_v3';
 const LEGACY_KEY = 'ttd_settings_v2';
 const SCRIPT_URL = '../../../../script.js';
 const EXT_KEY = 'ttd_danmaku_inject';
+const DS_TIMEOUT = 60000;
 
 const DEFAULT_PROMPT = `你是直播间的弹幕观众。阅读下面的剧情片段，写 {count} 条观众会发的弹幕。
 要求：
@@ -29,10 +30,15 @@ const DEFAULT_INJECT = `【直播间弹幕】
 const DEFAULT_SETTINGS = {
   enabled: false,
   mode: 'ai',            // ai | local
+  apiMode: 'host',       // host | deepseek
+  dsKey: '',
+  dsModel: 'deepseek-chat',
+  dsBase: 'https://api.deepseek.com',
+  dsTemp: 1.2,
   trigger: 'story',      // story | batch | manual
   loop: true,
   clearOnAdvance: true,
-  allowCharSee: false,   // 角色是否能看到弹幕
+  allowCharSee: false,
   injectCount: 6,
   injectDepth: 2,
   injectTemplate: DEFAULT_INJECT,
@@ -239,6 +245,7 @@ function normalizeSettings(input) {
   out.clearOnAdvance = !!out.clearOnAdvance;
   out.allowCharSee = !!out.allowCharSee;
   out.mode = out.mode === 'local' ? 'local' : 'ai';
+  out.apiMode = out.apiMode === 'deepseek' ? 'deepseek' : 'host';
 
   if (!['story', 'batch', 'manual'].includes(out.trigger)) {
     out.trigger = out.trigger === 'every' ? 'story' : 'batch';
@@ -254,6 +261,17 @@ function normalizeSettings(input) {
   out.gap = clamp(Math.round(Number(out.gap) || 3), 1, 30);
   out.injectCount = clamp(Math.round(Number(out.injectCount) || 6), 1, 20);
   out.injectDepth = clamp(Math.round(Number(out.injectDepth) || 0), 0, 10);
+  out.dsTemp = clamp(Number(out.dsTemp) || 1.2, 0, 2);
+
+  out.dsKey = typeof out.dsKey === 'string' ? out.dsKey.slice(0, 200) : '';
+  out.dsModel =
+    typeof out.dsModel === 'string' && out.dsModel.trim()
+      ? out.dsModel.trim().slice(0, 80)
+      : 'deepseek-chat';
+  out.dsBase =
+    typeof out.dsBase === 'string' && out.dsBase.trim()
+      ? out.dsBase.trim().slice(0, 200)
+      : 'https://api.deepseek.com';
 
   out.customPrompt =
     typeof out.customPrompt === 'string' && out.customPrompt.trim()
@@ -391,7 +409,6 @@ async function withInjectionSuspended(fn) {
   }
 }
 
-/* 宿主没有 setExtensionPrompt 时的兜底：直接改生成数据 */
 function injectIntoChatArray(chat) {
   if (!Array.isArray(chat)) {
     return;
@@ -417,7 +434,6 @@ function onGenerateAfterData(data) {
     return;
   }
 
-  /* chat completion 交给 CHAT_COMPLETION_PROMPT_READY，这里只处理文本补全 */
   if (Array.isArray(generateData.messages)) {
     return;
   }
@@ -435,6 +451,131 @@ function onChatCompletionPromptReady(data) {
 
   const chat = Array.isArray(data) ? data : data?.chat;
   injectIntoChatArray(chat);
+}
+
+/* --------------------------- DeepSeek API -------------------------- */
+
+function resolveEndpoint(base) {
+  const trimmed = String(base || '').trim().replace(/\/+$/, '');
+  const fallback = 'https://api.deepseek.com';
+  const root = trimmed || fallback;
+  return /\/chat\/completions$/i.test(root)
+    ? root
+    : `${root}/chat/completions`;
+}
+
+function describeHttpError(status, data) {
+  const detail =
+    data?.error?.message ||
+    data?.message ||
+    (typeof data === 'string' ? data : '');
+
+  const base =
+    status === 400
+      ? '请求格式错误'
+      : status === 401
+        ? 'Key 无效'
+        : status === 402
+          ? '余额不足'
+          : status === 403
+            ? '无权限'
+            : status === 404
+              ? '接口地址不对'
+              : status === 422
+                ? '参数被拒'
+                : status === 429
+                  ? '请求过快'
+                  : status >= 500
+                    ? '服务端错误'
+                    : `HTTP ${status}`;
+
+  return detail ? `${base}(${detail})` : base;
+}
+
+function shortError(text, max = 40) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+async function callDeepSeek(prompt, count, override) {
+  const key = String(override?.key ?? settings.dsKey ?? '').trim();
+  if (!key) {
+    return { ok: false, message: '未填 API Key' };
+  }
+
+  const model = String(override?.model ?? settings.dsModel ?? '').trim() || 'deepseek-chat';
+  const url = resolveEndpoint(override?.base ?? settings.dsBase);
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), DS_TIMEOUT)
+    : null;
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'user', content: prompt },
+        ],
+        temperature: clamp(Number(settings.dsTemp) || 1.2, 0, 2),
+        max_tokens: Math.max(256, Math.round(count * 90)),
+        stream: false,
+      }),
+      signal: controller ? controller.signal : undefined,
+    });
+
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      return { ok: false, message: describeHttpError(response.status, data) };
+    }
+
+    const text = data?.choices?.[0]?.message?.content;
+    if (typeof text === 'string' && text.trim()) {
+      return { ok: true, text: text.trim() };
+    }
+
+    const finish = data?.choices?.[0]?.finish_reason;
+    return {
+      ok: false,
+      message: finish === 'length' ? '输出被截断，试试减少条数' : '返回内容为空',
+    };
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      return { ok: false, message: '请求超时' };
+    }
+    console.warn('[剧情弹幕] DeepSeek 请求失败：', error);
+    return { ok: false, message: '网络或跨域被拦' };
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function testDeepSeek() {
+  setStatus('正在测试…');
+
+  const result = await callDeepSeek('只回复一个词：ok', 1);
+
+  if (result.ok) {
+    setStatus(`连接成功 · ${shortError(result.text, 12)}`);
+    return;
+  }
+
+  setStatus(`失败 · ${shortError(result.message, 40)}`);
 }
 
 /* ------------------------------ UI -------------------------------- */
@@ -463,6 +604,40 @@ function mountUI() {
           <option value="local">本地模板</option>
         </select>
       </label>
+
+      <label class="ttd-row"><span>生成接口</span>
+        <select id="ttd-apimode">
+          <option value="host">当前聊天模型</option>
+          <option value="deepseek">DeepSeek API</option>
+        </select>
+      </label>
+
+      <div id="ttd-dsblock">
+        <label class="ttd-row"><span>API Key</span>
+          <input type="password" id="ttd-dskey" class="ttd-input" autocomplete="off" spellcheck="false" placeholder="sk-...">
+        </label>
+
+        <label class="ttd-row"><span>模型</span>
+          <input type="text" id="ttd-dsmodel" class="ttd-input" list="ttd-dsmodels" spellcheck="false" placeholder="deepseek-chat">
+        </label>
+        <datalist id="ttd-dsmodels">
+          <option value="deepseek-chat"></option>
+          <option value="deepseek-reasoner"></option>
+        </datalist>
+
+        <label class="ttd-row"><span>接口地址</span>
+          <input type="text" id="ttd-dsbase" class="ttd-input" spellcheck="false" placeholder="https://api.deepseek.com">
+        </label>
+
+        <label class="ttd-row"><span>温度 <b id="ttd-dstemp-val">1.2</b></span>
+          <input type="range" id="ttd-dstemp" min="0" max="2" step="0.1">
+        </label>
+
+        <div class="ttd-actions ttd-actions-tight">
+          <button id="ttd-dstest" type="button">测试连接</button>
+        </div>
+        <p class="ttd-hint">Key 只保存在本机设置里，只会发往上面填的接口地址。DeepSeek 失败时会自动改用当前聊天模型，再不行才用本地模板。</p>
+      </div>
 
       <label class="ttd-row"><span>触发时机</span>
         <select id="ttd-trigger">
@@ -546,6 +721,13 @@ function mountUI() {
   layerEl = byId('ttd-layer');
 }
 
+function syncApiBlock() {
+  const block = byId('ttd-dsblock');
+  if (block) {
+    block.style.display = settings.apiMode === 'deepseek' ? 'block' : 'none';
+  }
+}
+
 function bindControls() {
   fabEl.addEventListener('click', () => togglePanel());
   byId('ttd-close').addEventListener('click', () => togglePanel(false));
@@ -560,6 +742,45 @@ function bindControls() {
     settings.enabled = !!event.target.checked;
     persist();
     applyEnabled(true);
+  });
+
+  byId('ttd-mode').addEventListener('change', (event) => {
+    settings.mode = event.target.value === 'local' ? 'local' : 'ai';
+    persist();
+  });
+
+  byId('ttd-apimode').addEventListener('change', (event) => {
+    settings.apiMode = event.target.value === 'deepseek' ? 'deepseek' : 'host';
+    persist();
+    syncApiBlock();
+    setStatus(settings.apiMode === 'deepseek' ? '已切到 DeepSeek' : '已切到聊天模型');
+  });
+
+  byId('ttd-dskey').addEventListener('input', (event) => {
+    settings.dsKey = event.target.value.slice(0, 200);
+    debounceSave('key', persist);
+  });
+
+  byId('ttd-dsmodel').addEventListener('change', (event) => {
+    settings.dsModel = event.target.value.trim() || 'deepseek-chat';
+    event.target.value = settings.dsModel;
+    persist();
+  });
+
+  byId('ttd-dsbase').addEventListener('change', (event) => {
+    settings.dsBase = event.target.value.trim() || 'https://api.deepseek.com';
+    event.target.value = settings.dsBase;
+    persist();
+  });
+
+  byId('ttd-dstemp').addEventListener('input', (event) => {
+    settings.dsTemp = clamp(Number(event.target.value) || 1.2, 0, 2);
+    byId('ttd-dstemp-val').textContent = settings.dsTemp.toFixed(1);
+    persist();
+  });
+
+  byId('ttd-dstest').addEventListener('click', () => {
+    testDeepSeek();
   });
 
   byId('ttd-clear-advance').addEventListener('change', (event) => {
@@ -578,11 +799,6 @@ function bindControls() {
     } else if (lastBatch.length) {
       playBatch(lastBatch);
     }
-  });
-
-  byId('ttd-mode').addEventListener('change', (event) => {
-    settings.mode = event.target.value === 'local' ? 'local' : 'ai';
-    persist();
   });
 
   byId('ttd-trigger').addEventListener('change', (event) => {
@@ -695,9 +911,15 @@ function bindControls() {
 
 function applySettingsToUI() {
   byId('ttd-enabled').checked = settings.enabled;
+  byId('ttd-mode').value = settings.mode;
+  byId('ttd-apimode').value = settings.apiMode;
+  byId('ttd-dskey').value = settings.dsKey;
+  byId('ttd-dsmodel').value = settings.dsModel;
+  byId('ttd-dsbase').value = settings.dsBase;
+  byId('ttd-dstemp').value = settings.dsTemp;
+  byId('ttd-dstemp-val').textContent = Number(settings.dsTemp).toFixed(1);
   byId('ttd-clear-advance').checked = settings.clearOnAdvance;
   byId('ttd-loop').checked = settings.loop;
-  byId('ttd-mode').value = settings.mode;
   byId('ttd-trigger').value = settings.trigger;
   byId('ttd-gap').value = settings.gap;
   byId('ttd-gap-val').textContent = `${settings.gap}s`;
@@ -714,6 +936,7 @@ function applySettingsToUI() {
   byId('ttd-inject-count').value = String(settings.injectCount);
   byId('ttd-inject-depth').value = String(settings.injectDepth);
   byId('ttd-inject-template').value = settings.injectTemplate;
+  syncApiBlock();
 }
 
 function togglePanel(force) {
@@ -1231,7 +1454,7 @@ function localComments(count) {
   return out;
 }
 
-async function callModel(prompt, count) {
+async function callHostModel(prompt, count) {
   const responseLength = Math.max(320, count * 56);
 
   const generateRaw = await resolveFunction('generateRaw');
@@ -1275,6 +1498,25 @@ async function callModel(prompt, count) {
   }
 
   return '';
+}
+
+async function generateDanmaku(prompt, count) {
+  if (settings.apiMode === 'deepseek') {
+    const remote = await callDeepSeek(prompt, count);
+    if (remote.ok) {
+      return { text: remote.text, note: 'DeepSeek' };
+    }
+
+    const host = await callHostModel(prompt, count);
+    if (host) {
+      return { text: host, note: `DeepSeek ${remote.message} · 用聊天模型` };
+    }
+
+    return { text: '', note: shortError(`DeepSeek ${remote.message}`, 34) };
+  }
+
+  const host = await callHostModel(prompt, count);
+  return { text: host, note: host ? '聊天模型' : '' };
 }
 
 function composeBatch(texts) {
@@ -1343,15 +1585,16 @@ async function runBurst(manual) {
     let note = '';
 
     if (settings.mode === 'ai' && excerpt) {
-      setStatus('AI 正在生成弹幕…');
-      const raw = await withInjectionSuspended(() =>
-        callModel(buildPrompt(settings.count, excerpt), settings.count),
+      setStatus(settings.apiMode === 'deepseek' ? 'DeepSeek 生成中…' : '生成中…');
+      const result = await withInjectionSuspended(() =>
+        generateDanmaku(buildPrompt(settings.count, excerpt), settings.count),
       );
-      texts = parseLines(raw, settings.count);
+      texts = parseLines(result.text, settings.count);
+      note = result.note;
 
       if (texts.length < Math.min(2, settings.count)) {
         texts = localComments(settings.count);
-        note = 'AI 无输出，已用本地模板';
+        note = note ? `${note} · 本地模板` : 'AI 无输出，已用本地模板';
       }
     } else {
       texts = localComments(settings.count);

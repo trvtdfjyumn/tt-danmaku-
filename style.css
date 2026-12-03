@@ -1,4 +1,4 @@
-/* 剧情弹幕 v0.3 — UI 与弹幕层样式 */
+/* 剧情弹幕 v0.6 — UI 与弹幕层样式 */
 
 #ttd-fab {
   position: fixed;
@@ -42,7 +42,7 @@
   right: 46px;
   top: 50%;
   transform: translateY(-50%) translateX(10px);
-  width: min(330px, calc(100vw - 52px));
+  width: min(340px, calc(100vw - 52px));
   max-height: 82vh;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -166,6 +166,35 @@
   margin: 0;
 }
 
+/* 文本 / 密钥输入 */
+.ttd-row input.ttd-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e8ecf7;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  box-sizing: border-box;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.ttd-row input.ttd-input::placeholder {
+  color: #6f7891;
+}
+
+.ttd-row input.ttd-input:focus {
+  outline: none;
+  border-color: rgba(139, 92, 246, 0.7);
+  background: rgba(255, 255, 255, 0.12);
+}
+
 .ttd-row input[type="range"] {
   flex: 1;
   min-width: 0;
@@ -207,6 +236,23 @@
 
 .ttd-row input[type="checkbox"]:checked::after {
   transform: translateX(19px);
+}
+
+/* DeepSeek 区块 */
+#ttd-dsblock {
+  margin: 2px 0 6px;
+  padding: 4px 0 2px;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.1);
+}
+
+.ttd-actions-tight {
+  margin-top: 8px;
+}
+
+.ttd-actions-tight button {
+  padding: 7px 0;
+  font-size: 11px;
+  color: #c9bcff;
 }
 
 /* 提示词区 */
