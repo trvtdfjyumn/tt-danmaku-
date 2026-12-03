@@ -1,5 +1,5 @@
 /**
- * 剧情弹幕 v0.3 — TauriTavern / SillyTavern 扩展
+ * 剧情弹幕 v0.4 — TauriTavern / SillyTavern 扩展
  * 纯 ES Module，无构建依赖。
  *
  * 安装：data/default-user/extensions/tt-danmaku/
@@ -22,9 +22,10 @@ const DEFAULT_PROMPT = `你是直播间的弹幕观众。阅读下面的剧情�
 
 const DEFAULT_SETTINGS = {
   enabled: false,
-  mode: 'ai',         // ai | local
-  trigger: 'story',   // story | batch | manual
+  mode: 'ai',            // ai | local
+  trigger: 'story',      // story | batch | manual
   loop: true,
+  clearOnAdvance: true,  // 新剧情时清掉旧弹幕
   count: 8,
   giftRatio: 30,
   area: 45,
@@ -125,6 +126,8 @@ let laneNext = [];
 
 let active = new Set();
 let pendingCount = 0;
+let gen = 0;
+
 let lastBatch = [];
 let cycleSeq = 0;
 let cycleTimers = [];
@@ -133,7 +136,7 @@ let cyclePoll = null;
 let msgCounter = 0;
 let lastRunAt = 0;
 let busy = false;
-let queuedRun = false;
+let queuedRun = null;
 let pendingTimer = null;
 let promptSaveTimer = null;
 
@@ -213,6 +216,7 @@ function normalizeSettings(input) {
   const out = { ...DEFAULT_SETTINGS, ...(input || {}) };
   out.enabled = !!out.enabled;
   out.loop = !!out.loop;
+  out.clearOnAdvance = !!out.clearOnAdvance;
   out.mode = out.mode === 'local' ? 'local' : 'ai';
 
   if (!['story', 'batch', 'manual'].includes(out.trigger)) {
@@ -330,6 +334,8 @@ function mountUI() {
         </select>
       </label>
 
+      <label class="ttd-row"><span>新剧情清屏</span><input type="checkbox" id="ttd-clear-advance"></label>
+
       <label class="ttd-row"><span>循环飘动</span><input type="checkbox" id="ttd-loop"></label>
 
       <label class="ttd-row"><span>循环间隔 <b id="ttd-gap-val">3s</b></span>
@@ -373,7 +379,7 @@ function mountUI() {
         <button id="ttd-clear" type="button">清屏</button>
       </div>
 
-      <p class="ttd-hint">循环飘动重复播放上一批内容，不会重复调用模型；「来一波」或剧情推进才重新生成。礼物弹幕按价格分五档，越贵越亮。</p>
+      <p class="ttd-hint">「新剧情清屏」只作用于剧情推进和每 3 条自动触发；手动按「来一波」会叠加在现有弹幕上。循环飘动重复播放上一批内容，不会重复调用模型。</p>
     </div>
     <div id="ttd-layer" aria-hidden="true"></div>
     `,
@@ -398,6 +404,11 @@ function bindControls() {
     settings.enabled = !!event.target.checked;
     persist();
     applyEnabled(true);
+  });
+
+  byId('ttd-clear-advance').addEventListener('change', (event) => {
+    settings.clearOnAdvance = !!event.target.checked;
+    persist();
   });
 
   byId('ttd-loop').addEventListener('change', (event) => {
@@ -491,6 +502,7 @@ function bindControls() {
 
 function applySettingsToUI() {
   byId('ttd-enabled').checked = settings.enabled;
+  byId('ttd-clear-advance').checked = settings.clearOnAdvance;
   byId('ttd-loop').checked = settings.loop;
   byId('ttd-mode').value = settings.mode;
   byId('ttd-trigger').value = settings.trigger;
@@ -637,8 +649,11 @@ function evictOldest() {
   }
 }
 
-function spawn(item, attempt = 0) {
+function spawn(item, attempt = 0, myGen = gen) {
   if (!settings.enabled || !layerEl) {
+    return;
+  }
+  if (myGen !== gen) {
     return;
   }
   if (!syncLayerRect()) {
@@ -716,8 +731,8 @@ function spawn(item, attempt = 0) {
       pendingCount += 1;
       setTimeout(() => {
         pendingCount -= 1;
-        if (settings.enabled) {
-          spawn(item, attempt + 1);
+        if (settings.enabled && myGen === gen) {
+          spawn(item, attempt + 1, myGen);
         }
       }, 2500 + attempt * 1500);
     }
@@ -765,6 +780,17 @@ function removeEntry(entry) {
   active.delete(entry);
 }
 
+/* 只清掉屏上正在飘的弹幕，不改动批次和循环 */
+function clearFlying() {
+  gen += 1;
+  for (const entry of [...active]) {
+    removeEntry(entry);
+  }
+  active.clear();
+  pendingCount = 0;
+  laneNext = laneNext.map(() => 0);
+}
+
 function stopCycle() {
   cycleSeq += 1;
   for (const timer of cycleTimers) {
@@ -780,12 +806,7 @@ function stopCycle() {
 function clearAll() {
   clearTimeout(pendingTimer);
   stopCycle();
-  for (const entry of [...active]) {
-    removeEntry(entry);
-  }
-  active.clear();
-  pendingCount = 0;
-  laneNext = laneNext.map(() => 0);
+  clearFlying();
 }
 
 function waitUntilIdle(seq) {
@@ -823,6 +844,7 @@ function waitUntilIdle(seq) {
 
 function playBatch(items) {
   lastBatch = items;
+  gen += 1;
   const seq = ++cycleSeq;
 
   for (const timer of cycleTimers) {
@@ -844,7 +866,7 @@ function playBatch(items) {
     cycleTimers.push(
       setTimeout(() => {
         if (seq === cycleSeq) {
-          spawn(item);
+          spawn(item, 0, gen);
         }
       }, delay),
     );
@@ -861,11 +883,12 @@ function playBatch(items) {
 
 function quickBurst(texts) {
   const seq = ++cycleSeq;
+  gen += 1;
   texts.forEach((text, index) => {
     cycleTimers.push(
       setTimeout(() => {
         if (seq === cycleSeq && settings.enabled) {
-          spawn({ kind: 'text', text });
+          spawn({ kind: 'text', text }, 0, gen);
         }
       }, index * 520 + Math.random() * 200),
     );
@@ -916,9 +939,7 @@ function buildExcerpt() {
 }
 
 function buildPrompt(count, excerpt) {
-  const template =
-    (settings.customPrompt || '').trim() || DEFAULT_PROMPT;
-
+  const template = (settings.customPrompt || '').trim() || DEFAULT_PROMPT;
   const hasStory = /\{story\}/.test(template);
 
   let text = template
@@ -1089,7 +1110,7 @@ async function runBurst(manual) {
   }
 
   if (busy) {
-    queuedRun = true;
+    queuedRun = manual;
     return;
   }
 
@@ -1130,21 +1151,30 @@ async function runBurst(manual) {
     setStatus(`${note ? note + ' · ' : ''}${items.length} 条`);
 
     if (settings.enabled && items.length) {
+      if (!manual && settings.clearOnAdvance) {
+        clearFlying();
+        stopCycle();
+      }
       playBatch(items);
     }
   } catch (error) {
     console.error('[剧情弹幕] 生成失败：', error);
     setStatus('生成失败，已用本地模板');
     if (settings.enabled) {
+      if (!manual && settings.clearOnAdvance) {
+        clearFlying();
+        stopCycle();
+      }
       playBatch(composeBatch(localComments(settings.count)));
     }
   } finally {
     busy = false;
-    if (queuedRun) {
-      queuedRun = false;
+    if (queuedRun !== null) {
+      const rerunManual = queuedRun;
+      queuedRun = null;
       setTimeout(() => {
         if (settings.enabled) {
-          runBurst(true);
+          runBurst(rerunManual);
         }
       }, 600);
     }
@@ -1198,7 +1228,7 @@ function onChatChanged() {
   lastBatch = [];
   msgCounter = 0;
   lastRunAt = 0;
-  queuedRun = false;
+  queuedRun = null;
   setStatus('待命');
 }
 
