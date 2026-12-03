@@ -1,5 +1,5 @@
 /**
- * 剧情弹幕 v0.4 — TauriTavern / SillyTavern 扩展
+ * 剧情弹幕 v0.5 — TauriTavern / SillyTavern 扩展
  * 纯 ES Module，无构建依赖。
  *
  * 安装：data/default-user/extensions/tt-danmaku/
@@ -9,6 +9,7 @@
 const SETTINGS_KEY = 'ttd_settings_v3';
 const LEGACY_KEY = 'ttd_settings_v2';
 const SCRIPT_URL = '../../../../script.js';
+const EXT_KEY = 'ttd_danmaku_inject';
 
 const DEFAULT_PROMPT = `你是直播间的弹幕观众。阅读下面的剧情片段，写 {count} 条观众会发的弹幕。
 要求：
@@ -20,12 +21,21 @@ const DEFAULT_PROMPT = `你是直播间的弹幕观众。阅读下面的剧情�
 【剧情片段】
 {story}`;
 
+const DEFAULT_INJECT = `【直播间弹幕】
+{danmaku}
+
+以上是观众刚发来的弹幕。角色能看见它们，可以瞥一眼、吐槽、被影响情绪或顺势互动，但不要逐条回应，也不要提到"系统""提示词"，保持原本的说话方式和世界观。`;
+
 const DEFAULT_SETTINGS = {
   enabled: false,
   mode: 'ai',            // ai | local
   trigger: 'story',      // story | batch | manual
   loop: true,
-  clearOnAdvance: true,  // 新剧情时清掉旧弹幕
+  clearOnAdvance: true,
+  allowCharSee: false,   // 角色是否能看到弹幕
+  injectCount: 6,
+  injectDepth: 2,
+  injectTemplate: DEFAULT_INJECT,
   count: 8,
   giftRatio: 30,
   area: 45,
@@ -111,6 +121,7 @@ const LOCAL_POOL = [
 const MAX_ACTIVE = 70;
 const MAX_WAIT_MS = 12000;
 const MAX_RETRY = 3;
+const MAX_RECENT = 20;
 
 let ctx = null;
 let settings = { ...DEFAULT_SETTINGS };
@@ -133,12 +144,16 @@ let cycleSeq = 0;
 let cycleTimers = [];
 let cyclePoll = null;
 
+let recentDanmaku = [];
+let injectionSuspended = false;
+let eventInjectionBound = false;
+
 let msgCounter = 0;
 let lastRunAt = 0;
 let busy = false;
 let queuedRun = null;
 let pendingTimer = null;
-let promptSaveTimer = null;
+let saveTimers = {};
 
 let rectObserver = null;
 let rectAttempts = 0;
@@ -191,6 +206,11 @@ function pick(list) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+function debounceSave(key, fn, delay = 400) {
+  clearTimeout(saveTimers[key]);
+  saveTimers[key] = setTimeout(fn, delay);
+}
+
 /* ------------------------------ 设置 ------------------------------- */
 
 function loadSettings() {
@@ -217,6 +237,7 @@ function normalizeSettings(input) {
   out.enabled = !!out.enabled;
   out.loop = !!out.loop;
   out.clearOnAdvance = !!out.clearOnAdvance;
+  out.allowCharSee = !!out.allowCharSee;
   out.mode = out.mode === 'local' ? 'local' : 'ai';
 
   if (!['story', 'batch', 'manual'].includes(out.trigger)) {
@@ -231,10 +252,18 @@ function normalizeSettings(input) {
   out.fontSize = clamp(Math.round(Number(out.fontSize) || 16), 12, 26);
   out.cooldown = clamp(Math.round(Number(out.cooldown) || 20000), 5000, 120000);
   out.gap = clamp(Math.round(Number(out.gap) || 3), 1, 30);
+  out.injectCount = clamp(Math.round(Number(out.injectCount) || 6), 1, 20);
+  out.injectDepth = clamp(Math.round(Number(out.injectDepth) || 0), 0, 10);
+
   out.customPrompt =
     typeof out.customPrompt === 'string' && out.customPrompt.trim()
       ? out.customPrompt.slice(0, 4000)
       : DEFAULT_PROMPT;
+
+  out.injectTemplate =
+    typeof out.injectTemplate === 'string' && out.injectTemplate.trim()
+      ? out.injectTemplate.slice(0, 2000)
+      : DEFAULT_INJECT;
 
   return out;
 }
@@ -297,6 +326,115 @@ async function resolveFunction(name) {
 
   fnCache.set(name, fn);
   return fn;
+}
+
+/* ------------------------- 角色可见弹幕 ---------------------------- */
+
+function buildInjectText() {
+  if (!settings.allowCharSee || !recentDanmaku.length) {
+    return '';
+  }
+
+  const list = recentDanmaku.slice(-settings.injectCount);
+  const lines = list.map((text) => `- ${text}`).join('\n');
+  const template = (settings.injectTemplate || '').trim() || DEFAULT_INJECT;
+
+  return template.replace(/\{danmaku\}/g, () => lines);
+}
+
+function injectPosition() {
+  const types = ctx?.extension_prompt_types;
+  return typeof types?.IN_CHAT === 'number' ? types.IN_CHAT : 1;
+}
+
+function injectRole() {
+  const roles = ctx?.extension_prompt_roles;
+  return typeof roles?.SYSTEM === 'number' ? roles.SYSTEM : 0;
+}
+
+async function setExtensionInjection(text) {
+  const fn = await resolveFunction('setExtensionPrompt');
+  if (typeof fn !== 'function') {
+    return false;
+  }
+
+  try {
+    fn(EXT_KEY, text, injectPosition(), settings.injectDepth, false, injectRole());
+    return true;
+  } catch (error) {
+    console.warn('[剧情弹幕] setExtensionPrompt 失败：', error);
+    return false;
+  }
+}
+
+async function applyInjection() {
+  if (injectionSuspended) {
+    return;
+  }
+  await setExtensionInjection(buildInjectText());
+}
+
+async function withInjectionSuspended(fn) {
+  const wasActive = settings.allowCharSee && recentDanmaku.length > 0;
+  if (wasActive) {
+    await setExtensionInjection('');
+  }
+
+  injectionSuspended = true;
+  try {
+    return await fn();
+  } finally {
+    injectionSuspended = false;
+    if (wasActive) {
+      await applyInjection();
+    }
+  }
+}
+
+/* 宿主没有 setExtensionPrompt 时的兜底：直接改生成数据 */
+function injectIntoChatArray(chat) {
+  if (!Array.isArray(chat)) {
+    return;
+  }
+
+  const text = buildInjectText();
+  if (!text) {
+    return;
+  }
+
+  const depth = clamp(settings.injectDepth, 0, 10);
+  const index = Math.max(0, chat.length - depth);
+  chat.splice(index, 0, { role: 'system', content: text });
+}
+
+function onGenerateAfterData(data) {
+  if (injectionSuspended || !settings.allowCharSee || !recentDanmaku.length) {
+    return;
+  }
+
+  const generateData = data?.generate_data;
+  if (!generateData) {
+    return;
+  }
+
+  /* chat completion 交给 CHAT_COMPLETION_PROMPT_READY，这里只处理文本补全 */
+  if (Array.isArray(generateData.messages)) {
+    return;
+  }
+
+  const text = buildInjectText();
+  if (text && typeof generateData.prompt === 'string') {
+    generateData.prompt += `\n\n${text}`;
+  }
+}
+
+function onChatCompletionPromptReady(data) {
+  if (injectionSuspended || !settings.allowCharSee || !recentDanmaku.length) {
+    return;
+  }
+
+  const chat = Array.isArray(data) ? data : data?.chat;
+  injectIntoChatArray(chat);
 }
 
 /* ------------------------------ UI -------------------------------- */
@@ -373,6 +511,24 @@ function mountUI() {
       <textarea id="ttd-prompt" class="ttd-textarea" rows="6" spellcheck="false"
         placeholder="用 {count} 表示条数、{story} 表示剧情片段、{char} 表示角色名"></textarea>
       <p class="ttd-hint">可用占位符：{count} 条数、{story} 剧情片段、{char} 角色名。没写 {story} 会自动把片段附在末尾。</p>
+
+      <label class="ttd-row"><span>角色可见弹幕</span><input type="checkbox" id="ttd-char-see"></label>
+
+      <label class="ttd-row"><span>可见条数</span>
+        <input type="number" id="ttd-inject-count" min="1" max="20" step="1" inputmode="numeric">
+      </label>
+
+      <label class="ttd-row"><span>注入深度</span>
+        <input type="number" id="ttd-inject-depth" min="0" max="10" step="1" inputmode="numeric">
+      </label>
+
+      <div class="ttd-prompt-head">
+        <span>注入说明</span>
+        <button id="ttd-inject-reset" type="button">恢复默认</button>
+      </div>
+      <textarea id="ttd-inject-template" class="ttd-textarea" rows="4" spellcheck="false"
+        placeholder="用 {danmaku} 表示弹幕列表"></textarea>
+      <p class="ttd-hint">开启后，最近一波弹幕会随下一次生成一起发给模型，角色能看见并作出反应。注入深度 0 追加在对话最末尾，1 紧贴最新一条消息之前，数字越大插得越靠前、对当前回复的影响越弱。这会额外消耗一点 token。</p>
 
       <div class="ttd-actions">
         <button id="ttd-burst" type="button">来一波</button>
@@ -481,8 +637,7 @@ function bindControls() {
   const promptEl = byId('ttd-prompt');
   promptEl.addEventListener('input', () => {
     settings.customPrompt = promptEl.value.slice(0, 4000);
-    clearTimeout(promptSaveTimer);
-    promptSaveTimer = setTimeout(persist, 400);
+    debounceSave('prompt', persist);
   });
 
   byId('ttd-prompt-reset').addEventListener('click', () => {
@@ -490,6 +645,44 @@ function bindControls() {
     byId('ttd-prompt').value = DEFAULT_PROMPT;
     persist();
     setStatus('提示词已恢复默认');
+  });
+
+  byId('ttd-char-see').addEventListener('change', (event) => {
+    settings.allowCharSee = !!event.target.checked;
+    persist();
+    applyInjection();
+    setStatus(settings.allowCharSee ? '角色可见已开启' : '角色可见已关闭');
+  });
+
+  byId('ttd-inject-count').addEventListener('change', (event) => {
+    settings.injectCount = clamp(parseInt(event.target.value, 10) || 6, 1, 20);
+    event.target.value = String(settings.injectCount);
+    persist();
+    applyInjection();
+  });
+
+  byId('ttd-inject-depth').addEventListener('change', (event) => {
+    settings.injectDepth = clamp(parseInt(event.target.value, 10) || 0, 0, 10);
+    event.target.value = String(settings.injectDepth);
+    persist();
+    applyInjection();
+  });
+
+  const injectEl = byId('ttd-inject-template');
+  injectEl.addEventListener('input', () => {
+    settings.injectTemplate = injectEl.value.slice(0, 2000);
+    debounceSave('inject', () => {
+      persist();
+      applyInjection();
+    });
+  });
+
+  byId('ttd-inject-reset').addEventListener('click', () => {
+    settings.injectTemplate = DEFAULT_INJECT;
+    byId('ttd-inject-template').value = DEFAULT_INJECT;
+    persist();
+    applyInjection();
+    setStatus('注入说明已恢复默认');
   });
 
   byId('ttd-burst').addEventListener('click', () => runBurst(true));
@@ -517,6 +710,10 @@ function applySettingsToUI() {
   byId('ttd-opacity').value = Math.round(settings.opacity * 100);
   byId('ttd-font').value = settings.fontSize;
   byId('ttd-prompt').value = settings.customPrompt;
+  byId('ttd-char-see').checked = settings.allowCharSee;
+  byId('ttd-inject-count').value = String(settings.injectCount);
+  byId('ttd-inject-depth').value = String(settings.injectDepth);
+  byId('ttd-inject-template').value = settings.injectTemplate;
 }
 
 function togglePanel(force) {
@@ -780,7 +977,6 @@ function removeEntry(entry) {
   active.delete(entry);
 }
 
-/* 只清掉屏上正在飘的弹幕，不改动批次和循环 */
 function clearFlying() {
   gen += 1;
   for (const entry of [...active]) {
@@ -1101,6 +1297,19 @@ function composeBatch(texts) {
   return shuffle(items);
 }
 
+function rememberBatch(items) {
+  recentDanmaku = items
+    .map((item) =>
+      item.kind === 'gift'
+        ? `${item.user} 送出 ${item.gift.name}×${item.qty || 1}`
+        : String(item.text || ''),
+    )
+    .filter(Boolean)
+    .slice(-MAX_RECENT);
+
+  applyInjection();
+}
+
 async function runBurst(manual) {
   if (!settings.enabled) {
     if (manual) {
@@ -1135,7 +1344,9 @@ async function runBurst(manual) {
 
     if (settings.mode === 'ai' && excerpt) {
       setStatus('AI 正在生成弹幕…');
-      const raw = await callModel(buildPrompt(settings.count, excerpt), settings.count);
+      const raw = await withInjectionSuspended(() =>
+        callModel(buildPrompt(settings.count, excerpt), settings.count),
+      );
       texts = parseLines(raw, settings.count);
 
       if (texts.length < Math.min(2, settings.count)) {
@@ -1151,6 +1362,7 @@ async function runBurst(manual) {
     setStatus(`${note ? note + ' · ' : ''}${items.length} 条`);
 
     if (settings.enabled && items.length) {
+      rememberBatch(items);
       if (!manual && settings.clearOnAdvance) {
         clearFlying();
         stopCycle();
@@ -1161,11 +1373,13 @@ async function runBurst(manual) {
     console.error('[剧情弹幕] 生成失败：', error);
     setStatus('生成失败，已用本地模板');
     if (settings.enabled) {
+      const items = composeBatch(localComments(settings.count));
+      rememberBatch(items);
       if (!manual && settings.clearOnAdvance) {
         clearFlying();
         stopCycle();
       }
-      playBatch(composeBatch(localComments(settings.count)));
+      playBatch(items);
     }
   } finally {
     busy = false;
@@ -1226,10 +1440,30 @@ function onChatChanged() {
   clearTimeout(pendingTimer);
   clearAll();
   lastBatch = [];
+  recentDanmaku = [];
   msgCounter = 0;
   lastRunAt = 0;
   queuedRun = null;
+  applyInjection();
   setStatus('待命');
+}
+
+function bindEventInjection(eventSource, eventTypes) {
+  if (eventInjectionBound) {
+    return;
+  }
+  eventInjectionBound = true;
+
+  eventSource.on(
+    eventTypes.GENERATE_AFTER_DATA || 'generate_after_data',
+    onGenerateAfterData,
+  );
+  eventSource.on(
+    eventTypes.CHAT_COMPLETION_PROMPT_READY || 'chat_completion_prompt_ready',
+    onChatCompletionPromptReady,
+  );
+
+  console.info('[剧情弹幕] 未找到 setExtensionPrompt，改用生成事件注入');
 }
 
 function wireEvents() {
@@ -1241,11 +1475,17 @@ function wireEvents() {
     return;
   }
 
-  const onMessage = eventTypes.MESSAGE_RECEIVED || 'message_received';
-  const onChat = eventTypes.CHAT_CHANGED || 'chat_changed';
+  eventSource.on(
+    eventTypes.MESSAGE_RECEIVED || 'message_received',
+    onMessageReceived,
+  );
+  eventSource.on(eventTypes.CHAT_CHANGED || 'chat_changed', onChatChanged);
 
-  eventSource.on(onMessage, onMessageReceived);
-  eventSource.on(onChat, onChatChanged);
+  resolveFunction('setExtensionPrompt').then((fn) => {
+    if (typeof fn !== 'function') {
+      bindEventInjection(eventSource, eventTypes);
+    }
+  });
 }
 
 function startRectSync() {
@@ -1292,6 +1532,7 @@ function startRectSync() {
 
   if (ctx) {
     wireEvents();
+    applyInjection();
   }
 
   startRectSync();
